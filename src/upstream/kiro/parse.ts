@@ -5,12 +5,12 @@ import type { JsonObject } from "../../core/types"
 import { canonicalUsageFromWireUsage, mergeCanonicalUsage, mergeServerToolUse } from "../../core/usage"
 import { DEFAULT_MAX_INPUT_TOKENS, kiroStreamProgressTimeoutMs } from "./constants"
 import { redact } from "./errors"
-import { findEventStart } from "./event-frames"
+import { findEventStart, readEventStreamHeaderBlocks } from "./event-frames"
 import { maybeHandleKiroServerTool, type KiroServerToolHandlers } from "./web-search"
 import { KIRO_WEB_FETCH_TOOL_NAME, maybeHandleKiroWebFetch, webFetchRequestsFromBlocks, type KiroWebFetchHandlers } from "./web-fetch"
 import type { KiroMcpSession } from "./mcp-toolset"
 import { parseKiroMeteringUsage } from "./metering"
-import type { KiroParsedEvent, KiroToolCall } from "./types"
+import { KiroStreamExceptionError, canonicalKiroStopReason, type KiroParsedEvent, type KiroToolCall } from "./types"
 
 /**
  * The server-tool handlers one Kiro turn can carry.
@@ -34,8 +34,21 @@ interface Accumulator {
   object: Record<string, unknown>
 }
 
+/** Safe summary of a frame the scanner did not recognize: header labels, payload size and top-level key names, never values. */
+export interface KiroUnrecognizedFrame {
+  eventType?: string
+  messageType?: string
+  exceptionType?: string
+  payloadChars: number
+  keys: string[]
+}
+
 const STREAM_NO_EVENT_KEEP_CHARS = 1024
 const MAX_PENDING_EVENT_CHARS = 1_000_000
+const MAX_RECORDED_UNRECOGNIZED_FRAMES = 8
+const MAX_RECORDED_FRAME_KEYS = 10
+const MAX_FRAME_LABEL_CHARS = 64
+const EXCEPTION_MESSAGE_TYPES = new Set(["exception", "error"])
 const fallbackTokenEncoder = new TextEncoder()
 const warnedKiroFallbackEstimators = new WeakSet<typeof console.warn>()
 
@@ -47,6 +60,7 @@ export class AwsEventStreamParser {
   private decoder = new TextDecoder()
   private warnedOversizedBuffer = false
   private invalidToolInput = false
+  private exception?: { exceptionType?: string; message: string }
 
   /** Telemetry: number of malformed events skipped during parsing. */
   skippedMalformedEvents = 0
@@ -54,6 +68,10 @@ export class AwsEventStreamParser {
   oversizedBufferTrims = 0
   /** Telemetry: number of duplicate content events suppressed. */
   duplicateContentSkips = 0
+  /** Telemetry: payload characters of frames the scanner did not recognize. */
+  discardedChars = 0
+  /** Telemetry: summaries of the first unrecognized frames, bounded to {@link MAX_RECORDED_UNRECOGNIZED_FRAMES}. */
+  unrecognizedFrames: KiroUnrecognizedFrame[] = []
 
   feed(chunk: Uint8Array) {
     return [...this.feedEvents(chunk)]
@@ -69,7 +87,10 @@ export class AwsEventStreamParser {
         this.trimNoiseBuffer()
         break
       }
-      if (start > 0) this.buffer = this.buffer.slice(start)
+      if (start > 0) {
+        this.inspectDiscarded(this.buffer.slice(0, start))
+        this.buffer = this.buffer.slice(start)
+      }
       const end = findJsonEnd(this.buffer)
       if (end < 0) {
         this.trimOversizedPendingEvent()
@@ -104,9 +125,24 @@ export class AwsEventStreamParser {
       skippedMalformedEvents: this.skippedMalformedEvents,
       oversizedBufferTrims: this.oversizedBufferTrims,
       duplicateContentSkips: this.duplicateContentSkips,
+      discardedChars: this.discardedChars,
+      unrecognizedFrames: [...this.unrecognizedFrames],
       pendingToolCall: this.active ? { name: this.active.name, callId: this.active.callId } : undefined,
       completedToolCalls: this.completed.length,
     }
+  }
+
+  /** Throw the first exception frame Kiro sent, if discarded text has carried one. */
+  throwIfException() {
+    if (this.exception) throw new KiroStreamExceptionError(this.exception.exceptionType, this.exception.message)
+  }
+
+  /** Inspect the buffered text that precedes any pending event, for a stream that has ended or is checked early. */
+  inspectRemainder() {
+    const start = findEventStart(this.buffer)
+    const noise = start < 0 ? this.buffer : this.buffer.slice(0, start)
+    this.inspectDiscarded(noise)
+    this.buffer = this.buffer.slice(noise.length)
   }
 
   getToolCalls() {
@@ -122,6 +158,8 @@ export class AwsEventStreamParser {
 
   finishToolCalls() {
     this.decoder.decode()
+    this.inspectRemainder()
+    this.throwIfException()
     if (findEventStart(this.buffer) >= 0) throw new Error("Kiro stream ended with an incomplete event")
     if (this.oversizedBufferTrims) throw new Error("Kiro stream discarded an oversized incomplete event")
     if (this.active) this.finalizeActive()
@@ -140,10 +178,50 @@ export class AwsEventStreamParser {
     this.skippedMalformedEvents = 0
     this.oversizedBufferTrims = 0
     this.duplicateContentSkips = 0
+    this.exception = undefined
+    this.discardedChars = 0
+    this.unrecognizedFrames = []
   }
 
   private trimNoiseBuffer() {
-    if (this.buffer.length > STREAM_NO_EVENT_KEEP_CHARS) this.buffer = this.buffer.slice(-STREAM_NO_EVENT_KEEP_CHARS)
+    if (this.buffer.length <= STREAM_NO_EVENT_KEEP_CHARS) return
+    let cut = this.buffer.length - STREAM_NO_EVENT_KEEP_CHARS
+    // Keep a frame whose headers start before the cut whole, so its payload is inspected together with its headers.
+    const spanning = readEventStreamHeaderBlocks(this.buffer).findLast((block) => block.start < cut)
+    if (spanning && cut - spanning.start <= STREAM_NO_EVENT_KEEP_CHARS) cut = spanning.start
+    this.inspectDiscarded(this.buffer.slice(0, cut))
+    this.buffer = this.buffer.slice(cut)
+  }
+
+  /**
+   * Read the frames in text the scanner is about to drop.
+   *
+   * A header block whose payload is not in `text` belongs to the recognized event that follows, so it is skipped.
+   * Exception frames keep their upstream message for the error; every other frame records only labels and sizes.
+   */
+  private inspectDiscarded(text: string) {
+    const blocks = readEventStreamHeaderBlocks(text)
+    blocks.forEach((block, index) => {
+      const region = text.slice(block.end, blocks[index + 1]?.start ?? text.length)
+      if (!region) return
+      const jsonEnd = region.startsWith("{") ? findJsonEnd(region) : -1
+      const payload = jsonEnd > 0 ? parseJsonObject(region.slice(0, jsonEnd)) : undefined
+      const messageType = block.headers[":message-type"]
+      const exceptionType = block.headers[":exception-type"] ?? block.headers[":error-code"]
+      const payloadChars = jsonEnd > 0 ? jsonEnd : region.length
+      this.discardedChars += payloadChars
+      if (messageType && EXCEPTION_MESSAGE_TYPES.has(messageType)) {
+        this.exception ??= { exceptionType, message: exceptionMessage(payload, block.headers) }
+      }
+      if (this.unrecognizedFrames.length >= MAX_RECORDED_UNRECOGNIZED_FRAMES) return
+      this.unrecognizedFrames.push({
+        ...(block.headers[":event-type"] ? { eventType: frameLabel(block.headers[":event-type"]) } : {}),
+        ...(messageType ? { messageType: frameLabel(messageType) } : {}),
+        ...(exceptionType ? { exceptionType: frameLabel(exceptionType) } : {}),
+        payloadChars,
+        keys: payload ? Object.keys(payload).slice(0, MAX_RECORDED_FRAME_KEYS).map(frameLabel) : [],
+      })
+    })
   }
 
   private trimOversizedPendingEvent() {
@@ -318,7 +396,7 @@ export async function collectKiroResponse(
     pendingThinking = undefined
   }
 
-  for await (const event of iterateKiroEvents(response.body, inputTokenEstimate, effectiveTools, serverTools, false, initialServerToolBlocks, prefaceText, maxInputTokens, mcp)) {
+  for await (const event of iterateKiroEvents(response.body, inputTokenEstimate, effectiveTools, serverTools, false, initialServerToolBlocks, prefaceText, maxInputTokens, mcp, true)) {
     if (event.type === "text_delta") {
       flushThinking()
       pendingText += event.delta
@@ -405,6 +483,8 @@ async function* iterateKiroEvents(
   prefaceText = "",
   maxInputTokens = DEFAULT_MAX_INPUT_TOKENS,
   mcp?: KiroMcpSession,
+  /** Rethrow {@link KiroStreamExceptionError} instead of yielding it, so a collected response keeps its status. */
+  throwStreamExceptions = false,
 ): AsyncIterable<Canonical_Event> {
   const parser = new AwsEventStreamParser()
   const thinking = new ThinkingBlockExtractor()
@@ -416,6 +496,10 @@ async function* iterateKiroEvents(
   let providerCredits: number | undefined
   let contextUsage: number | undefined
   let stopReason = "end_turn"
+  /** Set once a terminal `metadataEvent` arrives, so a turn that ends with only a stop reason is not read as a broken stream. */
+  let sawMetadataStop = false
+  /** The upstream refusal explanation, set when a content-filter/guardrail stop arrives; surfaced as an error, not a clean turn. */
+  let refusalMessage: string | undefined
   let sawToolCall = false
   let sawThinking = false
   let sawUpstreamText = false
@@ -468,6 +552,8 @@ async function* iterateKiroEvents(
       invalidToolInput: parserState.invalidToolInput,
       skippedMalformedEvents: parserState.skippedMalformedEvents,
       oversizedBufferTrims: parserState.oversizedBufferTrims,
+      discardedChars: parserState.discardedChars,
+      unrecognizedFrames: parserState.unrecognizedFrames,
     }
     const reason = redact(error instanceof Error ? error.message : String(error))
     const message = `${reason}; Kiro stream diagnostics: ${JSON.stringify(diagnostics)}`
@@ -647,7 +733,25 @@ async function* iterateKiroEvents(
         }
         if ("stop" in event && event.stop && !toolCalls.length && !sawToolCall) stopReason = "max_tokens"
         if ("contextUsagePercentage" in event && typeof event.contextUsagePercentage === "number") contextUsage = event.contextUsagePercentage
+        // Terminal metadata frame. A turn can end with only this and no content, so it is tracked
+        // separately from `stop`: its presence is what tells the completeness check below that an
+        // empty turn ended legitimately rather than the stream breaking. A tool-use stop does not
+        // override a tool call already seen this turn. An abnormal stop (a content filter or guardrail)
+        // is logged with its redacted detail and surfaced to the client as an error below, carrying the
+        // upstream explanation, so the client sees that the turn was refused and why.
+        if ("stopReason" in event && typeof event.stopReason === "string") {
+          sawMetadataStop = true
+          const mapped = canonicalKiroStopReason(event.stopReason)
+          if (mapped.normal) {
+            if (!(mapped.stopReason === "tool_use" && !sawToolCall)) stopReason = mapped.stopReason
+          } else {
+            refusalMessage = kiroRefusalNotice(event.stopDetails)
+            const details = "stopDetails" in event && event.stopDetails ? `; stopDetails: ${redact(JSON.stringify(event.stopDetails))}` : ""
+            console.warn(`Kiro ended a turn with stopReason=${event.stopReason}${details}`)
+          }
+        }
       }
+      parser.throwIfException()
     }
     const tail = thinking.finalize()
     if (tail.thinking) {
@@ -682,7 +786,15 @@ async function* iterateKiroEvents(
         yield* emitToolCall({ callId: block.callId, name: block.name, arguments: block.arguments })
       }
     }
-    if (!sawUpstreamText && !sawThinking && !sawToolCall && !sawServerToolOutput && stopReason !== "max_tokens") {
+    // A content filter or guardrail ended the turn with no answer. Surfaced as an error carrying the
+    // upstream explanation, not a clean `end_turn`: the client must see that the turn was refused and
+    // why, not a normal empty completion. Returned before the usage and stop events, so no clean
+    // message_stop follows. The model produced nothing, so this reports the refusal, it does not bypass it.
+    if (refusalMessage) {
+      yield { type: "error", message: refusalMessage }
+      return
+    }
+    if (!sawUpstreamText && !sawThinking && !sawToolCall && !sawServerToolOutput && stopReason !== "max_tokens" && !sawMetadataStop) {
       throw new Error("Kiro stream ended without usable content")
     }
     const outputTokens = usageOutputTokens ?? (text ? estimateKiroFallbackTokens(text) : 0)
@@ -718,7 +830,9 @@ async function* iterateKiroEvents(
     yield { type: "message_stop", stopReason }
   } catch (error) {
     releaseReader(error)
-    yield failure(error)
+    const failed = failure(error)
+    if (throwStreamExceptions && error instanceof KiroStreamExceptionError) throw error
+    yield failed
   } finally {
     releaseReader()
   }
@@ -756,6 +870,7 @@ function kiroEventKind(event: KiroParsedEvent) {
   if ("unit" in event) return "metering"
   if ("usage" in event) return "usage"
   if ("contextUsagePercentage" in event) return "context_usage"
+  if ("stopReason" in event || "stopDetails" in event) return "metadata"
   return "unknown"
 }
 
@@ -812,6 +927,53 @@ function findJsonEnd(value: string) {
 function appendInput(acc: Accumulator, input: string | Record<string, unknown>) {
   if (typeof input === "string") acc.text += input
   else Object.assign(acc.object, input)
+}
+
+function frameLabel(value: string) {
+  return value.slice(0, MAX_FRAME_LABEL_CHARS)
+}
+
+function parseJsonObject(value: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Upstream text of an exception frame: the payload `message` (or the `:error-message` header) plus its `reason`. */
+function exceptionMessage(payload: Record<string, unknown> | undefined, headers: Record<string, string>) {
+  const candidates = [payload?.message, payload?.Message, headers[":error-message"]]
+  const message = candidates.find((value): value is string => typeof value === "string") ?? ""
+  const reason = typeof payload?.reason === "string" ? `${message ? " " : ""}(reason: ${payload.reason})` : ""
+  return `${message}${reason}` || "no message"
+}
+
+/** Throw the exception frame a single chunk carries, so a rejected stream fails before any response is sent. */
+export function throwIfKiroStreamException(chunk: Uint8Array) {
+  const parser = new AwsEventStreamParser()
+  parser.feed(chunk)
+  parser.inspectRemainder()
+  parser.throwIfException()
+}
+
+/**
+ * Client-facing error message for a content-filter/guardrail stop, built from `metadataEvent.stopDetails`.
+ *
+ * The upstream `explanation` already tells the user what to do (switch model, start over), so it is
+ * relayed verbatim after a redaction pass, led by the filter `category` when present, and surfaced as
+ * the text of an error event rather than a normal turn. A stop with no usable detail still yields a
+ * short, actionable line.
+ */
+function kiroRefusalNotice(stopDetails: unknown): string {
+  const refusal = stopDetails && typeof stopDetails === "object" ? (stopDetails as Record<string, unknown>).refusal : undefined
+  const detail = refusal && typeof refusal === "object" ? refusal as Record<string, unknown> : {}
+  const category = typeof detail.category === "string" ? detail.category : ""
+  const explanation = typeof detail.explanation === "string" ? detail.explanation : ""
+  const lead = `Upstream model refused this request${category ? ` (filter category: ${category})` : ""}.`
+  const tail = explanation || "Select a different model, start a new conversation, or rephrase and try again."
+  return redact(`${lead} ${tail}`)
 }
 
 function validJsonString(value: string) {

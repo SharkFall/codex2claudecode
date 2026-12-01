@@ -23,7 +23,14 @@ export class ResponseHeadersTimeoutError extends Error {
 
 export async function streamWithFirstTokenRetry(
   makeResponse: (signal?: AbortSignal) => Promise<Response>,
-  options: { signal?: AbortSignal; timeoutMs?: number; headersTimeoutMs?: number; maxRetries?: number } = {},
+  options: {
+    signal?: AbortSignal
+    timeoutMs?: number
+    headersTimeoutMs?: number
+    maxRetries?: number
+    /** Checks the first chunk before the response is handed on; an error it throws is returned without retrying. */
+    inspectFirstChunk?: (chunk: Uint8Array) => void
+  } = {},
 ) {
   const timeoutMs = options.timeoutMs ?? kiroFirstTokenTimeoutMs()
   const headersTimeoutMs = options.headersTimeoutMs ?? kiroResponseHeadersTimeoutMs()
@@ -42,6 +49,7 @@ export async function streamWithFirstTokenRetry(
     try {
       const first = await readFirstChunk(reader, timeoutMs, signal)
       if (first.done) return rebuildResponse(response, reader)
+      options.inspectFirstChunk?.(first.value)
       return rebuildResponse(response, reader, first.value)
     } catch (error) {
       attemptController.abort(error)

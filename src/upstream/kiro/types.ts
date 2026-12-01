@@ -1,4 +1,4 @@
-import { classifyHttpError, classifyNetworkError, type KiroErrorCategory } from "./errors"
+import { classifyHttpError, classifyNetworkError, kiroStreamExceptionStatus, publicHttpErrorBody, type KiroErrorCategory } from "./errors"
 import type { KiroEffortSchemaPath } from "./model-metadata"
 
 export type KiroAuthType = "kiro_desktop" | "aws_sso_oidc"
@@ -149,6 +149,17 @@ export interface KiroContextUsageEvent {
   contextUsagePercentage: number
 }
 
+/**
+ * Terminal `metadataEvent` frame: Kiro ends a turn with this, carrying the reason it stopped.
+ *
+ * A turn can finish with only this frame and no assistant content when the model produces nothing,
+ * so it is the difference between a legitimately empty turn and a genuinely broken stream.
+ */
+export interface KiroMetadataEvent {
+  stopReason?: string
+  stopDetails?: Record<string, unknown>
+}
+
 export type KiroParsedEvent =
   | KiroContentEvent
   | KiroToolStartEvent
@@ -156,6 +167,27 @@ export type KiroParsedEvent =
   | KiroToolStopEvent
   | KiroUsageEvent
   | KiroContextUsageEvent
+  | KiroMetadataEvent
+
+/**
+ * Canonical stop reason for a Kiro `metadataEvent.stopReason`.
+ *
+ * Kiro sends AWS-style upper-snake values; matching is case- and separator-insensitive so a wire
+ * spelling such as `GUARDRAILS_INTERVENED`, `guardrail_intervened`, or `ContentFiltered` all land on
+ * `refusal`. `normal` marks the ordinary content-bearing endings, leaving `refusal` as the one that a
+ * caller may want to surface; an unrecognized value is treated as a normal `end_turn`.
+ */
+export function canonicalKiroStopReason(raw: string): { stopReason: string; normal: boolean } {
+  const key = raw.toLowerCase().replace(/[^a-z]/g, "")
+  if (key === "endturn" || key === "complete" || key === "finished") return { stopReason: "end_turn", normal: true }
+  if (key === "maxtokens" || key === "maxlength" || key === "length") return { stopReason: "max_tokens", normal: true }
+  if (key === "stopsequence") return { stopReason: "stop_sequence", normal: true }
+  if (key === "tooluse") return { stopReason: "tool_use", normal: true }
+  if (key === "contentfiltered" || key === "guardrailintervened" || key === "guardrailsintervened") {
+    return { stopReason: "refusal", normal: false }
+  }
+  return { stopReason: "end_turn", normal: true }
+}
 
 export interface KiroToolCall {
   callId: string
@@ -193,6 +225,25 @@ export class KiroHttpError extends Error {
     this.headers = headers
     this.body = body
     this.category = classifyHttpError(status, body)
+  }
+}
+
+/**
+ * An exception frame Kiro sent inside an HTTP 200 EventStream body.
+ *
+ * `message` is the public error text, already redacted and bounded, and `status` is the HTTP status
+ * the gateway reports for it when the client has not received a response yet.
+ */
+export class KiroStreamExceptionError extends Error {
+  readonly exceptionType: string | undefined
+  readonly status: number
+
+  constructor(exceptionType: string | undefined, upstreamMessage: string) {
+    const status = kiroStreamExceptionStatus(exceptionType)
+    super(publicHttpErrorBody(status, `Kiro stream exception (${exceptionType ?? "unknown"}): ${upstreamMessage}`))
+    this.name = "KiroStreamExceptionError"
+    this.exceptionType = exceptionType
+    this.status = status
   }
 }
 

@@ -20,9 +20,9 @@ import { KIRO_WEB_FETCH_TOOL_NAME, executeKiroWebFetch, kiroWebFetchTool } from 
 import { createKiroMcpSession, requestDeclaresMcpToolsets, type KiroMcpSession } from "./mcp-toolset"
 import type { KiroServerToolBundle } from "./parse"
 import { convertCanonicalToKiroPayload, trimNoticeText } from "./payload"
-import { collectKiroResponse, streamKiroResponse } from "./parse"
+import { collectKiroResponse, streamKiroResponse, throwIfKiroStreamException } from "./parse"
 import { FirstTokenTimeoutError, ResponseHeadersTimeoutError, streamWithFirstTokenRetry } from "./stream-retry"
-import { KiroHttpError, KiroMcpError, KiroNetworkError, PayloadTooLargeError, ToolNameTooLongError } from "./types"
+import { KiroHttpError, KiroMcpError, KiroNetworkError, KiroStreamExceptionError, PayloadTooLargeError, ToolNameTooLongError } from "./types"
 import type { KiroEffortSelection } from "./types"
 import { KiroModelMetadataRegistry } from "./model-metadata"
 import type { KiroModelEffortMetadata } from "./model-metadata"
@@ -315,7 +315,10 @@ export class Kiro_Upstream_Provider implements Upstream_Provider {
 
     try {
       const upstreamResponse = request.stream
-        ? await streamWithFirstTokenRetry((signal) => this.client.generateAssistantResponse(payload, { signal, stream: true }), { signal: options?.signal })
+        ? await streamWithFirstTokenRetry((signal) => this.client.generateAssistantResponse(payload, { signal, stream: true }), {
+            signal: options?.signal,
+            inspectFirstChunk: throwIfKiroStreamException,
+          })
         : await this.client.generateAssistantResponse(payload, { signal: options?.signal, stream: false })
       const response = options?.onResponseBodyChunk ? withChunkCallback(upstreamResponse, options.onResponseBodyChunk) : upstreamResponse
       // One bag, two independent members, each present only when the tool that needs it was actually
@@ -336,7 +339,7 @@ export class Kiro_Upstream_Provider implements Upstream_Provider {
       const initialServerToolBlocks = preflightWebSearch && fallbackWebSearchQuery ? webSearchBlocks(preflightWebSearch.toolUseId, fallbackWebSearchQuery, preflightWebSearch.results) : []
       const modelMaxInputTokens = this.modelMetadata.maxInputTokens(model)
       if (request.stream) return streamKiroResponse(response, model, effectiveTools, inputTokenEstimate, serverTools, initialServerToolBlocks, payloadTrimWarning, modelMaxInputTokens, mcp)
-      return collectKiroResponse(response, model, effectiveTools, inputTokenEstimate, serverTools, initialServerToolBlocks, payloadTrimWarning, modelMaxInputTokens, mcp)
+      return await collectKiroResponse(response, model, effectiveTools, inputTokenEstimate, serverTools, initialServerToolBlocks, payloadTrimWarning, modelMaxInputTokens, mcp)
     } catch (error) {
       const mapped = mapKiroError(error)
       if (mapped) return mapped
@@ -420,7 +423,7 @@ export class Kiro_Upstream_Provider implements Upstream_Provider {
           try {
             const upstreamResponse = await streamWithFirstTokenRetry(
               (signal) => client.generateAssistantResponse(payload, { signal, stream: true }),
-              { signal: options?.signal, maxRetries: 0 },
+              { signal: options?.signal, maxRetries: 0, inspectFirstChunk: throwIfKiroStreamException },
             )
             response = options?.onResponseBodyChunk ? withChunkCallback(upstreamResponse, options.onResponseBodyChunk) : upstreamResponse
           } catch (error) {
@@ -821,6 +824,7 @@ function mapKiroError(error: unknown): Canonical_ErrorResponse | undefined {
   if (error instanceof KiroHttpError) return { type: "canonical_error", status: error.status, headers: error.headers, body: publicHttpErrorBody(error.status, error.body, error.category) }
   if (error instanceof KiroNetworkError) return canonicalError(504, error.message)
   if (error instanceof KiroMcpError) return canonicalError(502, error.message)
+  if (error instanceof KiroStreamExceptionError) return canonicalError(error.status, error.message)
 }
 
 const inputTokenEstimateEncoder = new TextEncoder()

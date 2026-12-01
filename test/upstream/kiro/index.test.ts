@@ -4,6 +4,7 @@ import type { Canonical_Event, Canonical_Request } from "../../../src/core/canon
 import { CLAUDE_CONTEXT_LIMIT_MESSAGE, Kiro_Auth_Manager, Kiro_Client, Kiro_Upstream_Provider, computeEffectiveTools } from "../../../src/upstream/kiro"
 import { PAYLOAD_SIZE_LIMIT_BYTES } from "../../../src/upstream/kiro/constants"
 import { KiroHttpError, KiroMcpError, KiroNetworkError } from "../../../src/upstream/kiro/types"
+import { byteStream, concatFrames, kiroEventFrame, kiroExceptionFrame } from "./event-stream-frames"
 
 function request(overrides: Partial<Canonical_Request> = {}): Canonical_Request {
   return {
@@ -977,6 +978,41 @@ describe("Kiro upstream provider", () => {
     expect(body).toContain("Kiro quota/rate limit error")
     expect(body).not.toContain("secret-token-value")
     expect(body).toContain("[redacted]")
+  })
+
+  test("maps a Kiro exception frame in the first streamed chunk to its HTTP status without retrying", async () => {
+    let generateCalls = 0
+    const result = await providerWithClient({
+      generateAssistantResponse: () => {
+        generateCalls += 1
+        return Promise.resolve(new Response(byteStream(concatFrames(
+          kiroEventFrame("contextUsageEvent", { contextUsagePercentage: 0.6485 }),
+          kiroExceptionFrame("ThrottlingException", { message: "Too many requests" }),
+        ))))
+      },
+      listAvailableModels: () => Promise.resolve([]),
+      checkHealth: () => Promise.resolve({ ok: true }),
+    }).proxy(request({ stream: true, tools: [] }))
+
+    expect(result).toMatchObject({ type: "canonical_error", status: 429 })
+    const body = result.type === "canonical_error" ? result.body : ""
+    expect(body).toContain("Kiro quota/rate limit error")
+    expect(body).toContain("ThrottlingException")
+    expect(generateCalls).toBe(1)
+  })
+
+  test("maps a Kiro exception frame in a non-streaming response to its HTTP status", async () => {
+    const result = await providerWithClient({
+      generateAssistantResponse: () => Promise.resolve(new Response(byteStream(kiroExceptionFrame("ValidationException", {
+        message: "Input is too long.",
+        reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+      })))),
+      listAvailableModels: () => Promise.resolve([]),
+      checkHealth: () => Promise.resolve({ ok: true }),
+    }).proxy(request({ tools: [] }))
+
+    expect(result).toMatchObject({ type: "canonical_error", status: 400 })
+    expect(result.type === "canonical_error" ? result.body : "").toContain("Kiro payload/context error")
   })
 
   test("maps opaque Kiro payload errors to context guidance", async () => {

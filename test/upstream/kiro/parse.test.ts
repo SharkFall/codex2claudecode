@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import { countTokens } from "gpt-tokenizer"
 
-import { AwsEventStreamParser, collectKiroResponse, streamKiroResponse, ThinkingBlockExtractor } from "../../../src/upstream/kiro/parse"
+import { AwsEventStreamParser, collectKiroResponse, streamKiroResponse, ThinkingBlockExtractor, throwIfKiroStreamException } from "../../../src/upstream/kiro/parse"
 import { DEFAULT_MAX_INPUT_TOKENS } from "../../../src/upstream/kiro/constants"
+import { KiroStreamExceptionError, canonicalKiroStopReason } from "../../../src/upstream/kiro/types"
+import { byteStream, concatFrames, kiroEventFrame, kiroExceptionFrame } from "./event-stream-frames"
 import type { Canonical_Event } from "../../../src/core/canonical"
 
 const fallbackTokenEncoder = new TextEncoder()
@@ -977,5 +979,170 @@ describe("Kiro incremental client tool arguments", () => {
     expect(calls).toEqual(["{}"])
     expect(events.some((event) => event.type === "tool_call_delta" || event.type === "tool_call_done")).toBe(false)
     expect(events.some((event) => event.type === "server_tool_block")).toBe(true)
+  })
+})
+
+describe("Kiro EventStream frames the scanner does not recognize", () => {
+  const contextUsage = () => kiroEventFrame("contextUsageEvent", { contextUsagePercentage: 0.6485 })
+  const throttled = () => kiroExceptionFrame("ThrottlingException", { message: "Too many requests, please wait before trying again." })
+
+  async function streamEvents(...chunks: Uint8Array[]) {
+    const events: Canonical_Event[] = []
+    for await (const event of streamKiroResponse(new Response(byteStream(...chunks)), "kiro", [], 10).events) events.push(event)
+    return events
+  }
+
+  test("reports an exception frame that follows a context-usage frame with its type and message", async () => {
+    const events = await streamEvents(concatFrames(contextUsage(), throttled()))
+
+    expect(events).toHaveLength(1)
+    const error = events[0]
+    expect(error.type).toBe("error")
+    const message = error.type === "error" ? error.message : ""
+    expect(message).toContain("Kiro quota/rate limit error (429)")
+    expect(message).toContain("ThrottlingException")
+    expect(message).toContain("Too many requests")
+    expect(message).not.toContain("without usable content")
+  })
+
+  test("rejects a collected response with the exception status", async () => {
+    const response = new Response(byteStream(concatFrames(contextUsage(), kiroExceptionFrame("ValidationException", {
+      message: "Input is too long.",
+      reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+    }))))
+
+    const error = await collectKiroResponse(response, "kiro", [], 10).then(() => undefined, (reason: unknown) => reason)
+
+    expect(error).toBeInstanceOf(KiroStreamExceptionError)
+    expect((error as KiroStreamExceptionError).status).toBe(400)
+    expect((error as Error).message).toContain("Kiro payload/context error (400)")
+    expect((error as Error).message).toContain("Input is too long.")
+  })
+
+  test("fails a stream whose exception frame arrives after content instead of ending it normally", async () => {
+    const events = await streamEvents(kiroEventFrame("assistantResponseEvent", { content: "partial" }), throttled())
+
+    expect(events.map((event) => event.type)).toEqual(["text_delta", "error"])
+    expect(events.some((event) => event.type === "message_stop")).toBe(false)
+  })
+
+  test("records unknown event frames by type, size and key names only", async () => {
+    const parser = new AwsEventStreamParser()
+    const unknown = kiroEventFrame("followupPromptEvent", { followupPrompt: { content: "private follow-up text" } })
+
+    expect(parser.feed(concatFrames(unknown, kiroEventFrame("assistantResponseEvent", { content: "hi" })))).toEqual([{ content: "hi" }])
+    const diagnostics = parser.diagnostics()
+    expect(diagnostics.unrecognizedFrames).toEqual([
+      { eventType: "followupPromptEvent", messageType: "event", payloadChars: 55, keys: ["followupPrompt"] },
+    ])
+    expect(diagnostics.discardedChars).toBe(55)
+    expect(JSON.stringify(diagnostics)).not.toContain("private follow-up text")
+  })
+
+  test("names unknown frames in the no-usable-content diagnostics", async () => {
+    const events = await streamEvents(concatFrames(contextUsage(), kiroEventFrame("invalidStateEvent", { reason: "x", message: "y" })))
+
+    const message = events[0]?.type === "error" ? events[0].message : ""
+    expect(message).toContain("without usable content")
+    expect(message).toContain("\"eventType\":\"invalidStateEvent\"")
+    expect(message).toContain("\"keys\":[\"reason\",\"message\"]")
+  })
+
+  test("keeps normal binary frames free of unrecognized-frame telemetry", async () => {
+    const parser = new AwsEventStreamParser()
+    const events = parser.feed(concatFrames(
+      kiroEventFrame("assistantResponseEvent", { content: "hello" }),
+      contextUsage(),
+      kiroEventFrame("meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.0148 }),
+    ))
+    parser.finishToolCalls()
+
+    expect(events).toHaveLength(3)
+    expect(parser.diagnostics()).toMatchObject({ discardedChars: 0, unrecognizedFrames: [] })
+  })
+
+  test("checks a single chunk for an exception frame", () => {
+    expect(() => throwIfKiroStreamException(concatFrames(contextUsage(), throttled()))).toThrow(KiroStreamExceptionError)
+    const normal = concatFrames(kiroEventFrame("assistantResponseEvent", { content: "ok" }), contextUsage())
+    expect(() => throwIfKiroStreamException(normal)).not.toThrow()
+  })
+})
+
+describe("Kiro metadataEvent turn endings", () => {
+  const contextUsage = () => kiroEventFrame("contextUsageEvent", { contextUsagePercentage: 0.6485 })
+  const metadata = (stopReason: string, stopDetails: object = {}) => kiroEventFrame("metadataEvent", { stopReason, stopDetails })
+
+  async function streamEvents(...chunks: Uint8Array[]) {
+    const events: Canonical_Event[] = []
+    for await (const event of streamKiroResponse(new Response(byteStream(...chunks)), "kiro", [], 10).events) events.push(event)
+    return events
+  }
+
+  test("ends an empty turn with message_stop instead of a 500 when only a stop reason arrives", async () => {
+    const events = await streamEvents(concatFrames(contextUsage(), metadata("END_TURN")))
+
+    expect(events.some((event) => event.type === "error")).toBe(false)
+    const stop = events.find((event) => event.type === "message_stop")
+    expect(stop).toEqual({ type: "message_stop", stopReason: "end_turn" })
+  })
+
+  test("surfaces a content-filter refusal as an error carrying its category and explanation, not a clean end", async () => {
+    const stopDetails = { refusal: { category: "CYBER", explanation: "The selected model cannot continue this conversation." } }
+    const events = await streamEvents(concatFrames(contextUsage(), metadata("CONTENT_FILTERED", stopDetails)))
+
+    const error = events.find((event) => event.type === "error")
+    expect(error?.type).toBe("error")
+    const message = error?.type === "error" ? error.message : ""
+    expect(message).toContain("filter category: CYBER")
+    expect(message).toContain("The selected model cannot continue this conversation.")
+    expect(events.some((event) => event.type === "message_stop")).toBe(false)
+  })
+
+  test("gives a refusal with no detail a short actionable error line", async () => {
+    const events = await streamEvents(concatFrames(contextUsage(), metadata("CONTENT_FILTERED")))
+
+    const error = events.find((event) => event.type === "error")
+    const message = error?.type === "error" ? error.message : ""
+    expect(message).toContain("Upstream model refused this request.")
+    expect(message).toContain("Select a different model")
+    expect(message).not.toContain("filter category")
+    expect(events.some((event) => event.type === "message_stop")).toBe(false)
+  })
+
+  test("keeps streamed content and applies the metadata stop reason", async () => {
+    const events = await streamEvents(kiroEventFrame("assistantResponseEvent", { content: "hello" }), metadata("MAX_TOKENS"))
+
+    const text = events.flatMap((event) => event.type === "text_delta" ? [event.delta] : []).join("")
+    expect(text).toBe("hello")
+    expect(events.find((event) => event.type === "message_stop")).toEqual({ type: "message_stop", stopReason: "max_tokens" })
+  })
+
+  test("does not count the metadata frame as unrecognized", () => {
+    const parser = new AwsEventStreamParser()
+    parser.feed(concatFrames(contextUsage(), metadata("END_TURN")))
+    parser.finishToolCalls()
+
+    expect(parser.diagnostics()).toMatchObject({ discardedChars: 0, unrecognizedFrames: [] })
+  })
+
+  test("rejects a collected content-filter refusal with the upstream explanation instead of a clean turn", async () => {
+    const stopDetails = { refusal: { category: "CYBER", explanation: "The selected model cannot continue this conversation." } }
+    const response = new Response(byteStream(concatFrames(contextUsage(), metadata("GUARDRAILS_INTERVENED", stopDetails))))
+    const error = await collectKiroResponse(response, "kiro", [], 10).then(() => undefined, (reason: unknown) => reason)
+
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain("filter category: CYBER")
+    expect((error as Error).message).toContain("The selected model cannot continue this conversation.")
+  })
+})
+
+describe("Kiro stop reason mapping", () => {
+  test("normalizes wire spellings case- and separator-insensitively", () => {
+    expect(canonicalKiroStopReason("END_TURN")).toEqual({ stopReason: "end_turn", normal: true })
+    expect(canonicalKiroStopReason("max_tokens")).toEqual({ stopReason: "max_tokens", normal: true })
+    expect(canonicalKiroStopReason("Tool_Use")).toEqual({ stopReason: "tool_use", normal: true })
+    expect(canonicalKiroStopReason("guardrail_intervened")).toEqual({ stopReason: "refusal", normal: false })
+    expect(canonicalKiroStopReason("ContentFiltered")).toEqual({ stopReason: "refusal", normal: false })
+    expect(canonicalKiroStopReason("something_new")).toEqual({ stopReason: "end_turn", normal: true })
   })
 })

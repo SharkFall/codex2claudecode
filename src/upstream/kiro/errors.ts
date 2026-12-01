@@ -47,6 +47,17 @@ export function publicHttpErrorBody(status: number, body: string, category = cla
   return preview
 }
 
+/** HTTP status for an exception frame Kiro sent inside a 200 EventStream body, keyed by its `:exception-type`. */
+export function kiroStreamExceptionStatus(exceptionType: string | undefined) {
+  const name = exceptionType?.split("#").pop()?.split(":")[0]
+  if (name === "ThrottlingException" || name === "ServiceQuotaExceededException") return 429
+  if (name === "AccessDeniedException" || name === "UnauthorizedException" || name === "ExpiredTokenException") return 403
+  if (name === "ValidationException") return 400
+  if (name === "ServiceUnavailableException") return 503
+  if (name === "InternalServerException") return 500
+  return 502
+}
+
 export function redact(value: string) {
   let redacted = value.replace(TOKEN_LIKE, REDACTED)
   redacted = redacted.replace(new RegExp(`("(?:${SECRET_KEYS.source})"\\s*:\\s*")([^"]+)(")`, "gi"), `$1${REDACTED}$3`)

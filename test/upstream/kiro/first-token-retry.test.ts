@@ -114,6 +114,33 @@ describe("Kiro first-token retry", () => {
       expect(calls).toBe(1)
     }
   })
+
+  test("returns a first-chunk inspection error without retrying", async () => {
+    let calls = 0
+    let cancelled = 0
+    const rejected = new Error("rejected first chunk")
+    const error = await streamWithFirstTokenRetry(() => {
+      calls += 1
+      return Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode("exception"))
+        },
+        cancel() {
+          cancelled += 1
+        },
+      })))
+    }, {
+      timeoutMs: 50,
+      maxRetries: 2,
+      inspectFirstChunk: () => {
+        throw rejected
+      },
+    }).then(() => undefined, (reason: unknown) => reason)
+
+    expect(error).toBe(rejected)
+    expect(calls).toBe(1)
+    expect(cancelled).toBe(1)
+  })
 })
 
 describe("Kiro response wait boundaries", () => {

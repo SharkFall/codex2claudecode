@@ -16,7 +16,9 @@
  * The first six are the set the scanner has always matched. `{"unit":` is the measured
  * `meteringEvent` payload `{"unit":"credit","unitPlural":"credits","usage":0.0148}`
  * (`.omc/research/kiro-wire-spike.md` §2, §3), which the old list omitted, so metering frames
- * were skipped as noise (Requirement 5.1).
+ * were skipped as noise (Requirement 5.1). `{"stopReason":` and `{"stopDetails":` are the terminal
+ * `metadataEvent` payload under either key order; omitting them made a turn that ended with only a
+ * stop reason and no content look like an empty stream and raise a spurious 500.
  */
 export const KIRO_EVENT_START_PATTERNS: readonly string[] = [
   "{\"contextUsagePercentage\":",
@@ -26,7 +28,56 @@ export const KIRO_EVENT_START_PATTERNS: readonly string[] = [
   "{\"stop\":",
   "{\"usage\":",
   "{\"unit\":",
+  "{\"stopReason\":",
+  "{\"stopDetails\":",
 ]
+
+/** One run of contiguous string headers: where it starts, and the offset where that frame's payload begins. */
+export interface EventStreamHeaderBlock {
+  headers: Record<string, string>
+  start: number
+  end: number
+}
+
+const EVENT_STREAM_STRING_HEADER_TYPE = 7
+const EVENT_STREAM_HEADER_NAME = /^:[a-z][a-z-]*$/
+
+/**
+ * Find the string headers of each frame in decoded EventStream text.
+ *
+ * A string header is `name length (1 byte) | name | type 7 | value length (2 bytes, big-endian) | value`.
+ * Header names, the type byte, and the short ASCII values Kiro sends survive UTF-8 decoding, so
+ * `:event-type`, `:message-type` and `:exception-type` stay readable even though the prelude and
+ * CRC bytes do not. Headers that directly follow one another belong to the same frame.
+ */
+export function readEventStreamHeaderBlocks(text: string): EventStreamHeaderBlock[] {
+  const blocks: EventStreamHeaderBlock[] = []
+  let current: EventStreamHeaderBlock | undefined
+  for (let colon = text.indexOf(":", 1); colon >= 0; colon = text.indexOf(":", colon + 1)) {
+    const header = readStringHeader(text, colon)
+    if (!header) continue
+    if (current && current.end === colon - 1) current.headers[header.name] = header.value
+    else blocks.push(current = { headers: { [header.name]: header.value }, start: colon - 1, end: header.end })
+    current.end = header.end
+    colon = header.end - 1
+  }
+  return blocks
+}
+
+function readStringHeader(text: string, colon: number) {
+  const nameLength = text.charCodeAt(colon - 1)
+  const name = text.slice(colon, colon + nameLength)
+  if (name.length !== nameLength || !EVENT_STREAM_HEADER_NAME.test(name)) return undefined
+  const typeAt = colon + nameLength
+  if (text.charCodeAt(typeAt) !== EVENT_STREAM_STRING_HEADER_TYPE) return undefined
+  const high = text.charCodeAt(typeAt + 1)
+  const low = text.charCodeAt(typeAt + 2)
+  if (!(high < 0x80 && low < 0x80)) return undefined
+  const valueStart = typeAt + 3
+  const end = valueStart + high * 256 + low
+  if (end > text.length) return undefined
+  return { name, value: text.slice(valueStart, end), end }
+}
 
 export function findEventStart(buffer: string) {
   // Only match patterns at the start of a top-level JSON object.
