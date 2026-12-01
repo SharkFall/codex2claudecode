@@ -93,6 +93,48 @@ describe("Kiro upstream provider", () => {
     expect(payload.conversationState.currentMessage.userInputMessage.content).not.toContain("<thinking_mode>")
   })
 
+  test("returns a Claude context-window error before any upstream call when the estimate exceeds the model input window", async () => {
+    let generateCalls = 0
+    const provider = providerWithClient({
+      generateAssistantResponse: () => {
+        generateCalls += 1
+        return Promise.resolve(new Response('{"content":"ok"}'))
+      },
+      listAvailableModels: () => Promise.resolve(["claude-sonnet-4.6"]),
+      listAvailableModelsFull: () => Promise.resolve({
+        models: [{ modelId: "claude-sonnet-4.6", tokenLimits: { maxInputTokens: 5, maxOutputTokens: 64000 } }],
+      }),
+      checkHealth: () => Promise.resolve({ ok: true }),
+    })
+
+    const result = await provider.proxy(request({ model: "claude-sonnet-4.6", tools: [], metadata: { source: "claude" } }))
+
+    expect(result.type).toBe("canonical_error")
+    expect(result.type === "canonical_error" ? result.status : 0).toBe(400)
+    expect(result.type === "canonical_error" ? result.body : "").toContain(CLAUDE_CONTEXT_LIMIT_MESSAGE)
+    expect(generateCalls).toBe(0)
+  })
+
+  test("does not apply the input-token ceiling for non-Claude clients", async () => {
+    let generateCalls = 0
+    const provider = providerWithClient({
+      generateAssistantResponse: () => {
+        generateCalls += 1
+        return Promise.resolve(new Response('{"content":"ok"}'))
+      },
+      listAvailableModels: () => Promise.resolve(["claude-sonnet-4.6"]),
+      listAvailableModelsFull: () => Promise.resolve({
+        models: [{ modelId: "claude-sonnet-4.6", tokenLimits: { maxInputTokens: 5, maxOutputTokens: 64000 } }],
+      }),
+      checkHealth: () => Promise.resolve({ ok: true }),
+    })
+
+    const result = await provider.proxy(request({ model: "claude-sonnet-4.6", tools: [], metadata: {} }))
+
+    expect(result.type).toBe("canonical_response")
+    expect(generateCalls).toBe(1)
+  })
+
   // Task 22.1 turned both of the two cases below from a 400 into a declared degradation, so the
   // 400 they assert is now the *strict* outcome. They are kept as the strict pair rather than
   // deleted: the messages they check are the ones a rejection still carries, and asserting them

@@ -19,7 +19,7 @@ import { kiroWebSearchTool, webSearchBlocks } from "./web-search"
 import { KIRO_WEB_FETCH_TOOL_NAME, executeKiroWebFetch, kiroWebFetchTool } from "./web-fetch"
 import { createKiroMcpSession, requestDeclaresMcpToolsets, type KiroMcpSession } from "./mcp-toolset"
 import type { KiroServerToolBundle } from "./parse"
-import { convertCanonicalToKiroPayload, trimNoticeText } from "./payload"
+import { CLAUDE_CONTEXT_LIMIT_MESSAGE, convertCanonicalToKiroPayload, trimNoticeText } from "./payload"
 import { collectKiroResponse, streamKiroResponse, throwIfKiroStreamException } from "./parse"
 import { FirstTokenTimeoutError, ResponseHeadersTimeoutError, streamWithFirstTokenRetry } from "./stream-retry"
 import { KiroHttpError, KiroMcpError, KiroNetworkError, KiroStreamExceptionError, PayloadTooLargeError, ToolNameTooLongError } from "./types"
@@ -312,6 +312,13 @@ export class Kiro_Upstream_Provider implements Upstream_Provider {
       throw error
     }
     const inputTokenEstimate = estimateInputTokens(payload)
+    const modelMaxInputTokens = this.modelMetadata.maxInputTokens(model)
+    // Fail fast before the upstream round trip when the estimated input already exceeds the model's
+    // input window. Only for Claude Code, which turns a context-window error into its own compaction;
+    // other clients keep the byte-based history trimming instead.
+    if (signalClaudeContextLimit && inputTokenEstimate > modelMaxInputTokens) {
+      return canonicalError(400, CLAUDE_CONTEXT_LIMIT_MESSAGE)
+    }
 
     try {
       const upstreamResponse = request.stream
@@ -337,7 +344,6 @@ export class Kiro_Upstream_Provider implements Upstream_Provider {
           }
         : undefined
       const initialServerToolBlocks = preflightWebSearch && fallbackWebSearchQuery ? webSearchBlocks(preflightWebSearch.toolUseId, fallbackWebSearchQuery, preflightWebSearch.results) : []
-      const modelMaxInputTokens = this.modelMetadata.maxInputTokens(model)
       if (request.stream) return streamKiroResponse(response, model, effectiveTools, inputTokenEstimate, serverTools, initialServerToolBlocks, payloadTrimWarning, modelMaxInputTokens, mcp)
       return await collectKiroResponse(response, model, effectiveTools, inputTokenEstimate, serverTools, initialServerToolBlocks, payloadTrimWarning, modelMaxInputTokens, mcp)
     } catch (error) {
