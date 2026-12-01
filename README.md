@@ -689,11 +689,32 @@ If a Claude Code request exceeds Kiro's byte limit, the gateway returns a
 Claude-style context-window error instead of trimming the history itself,
 allowing Claude Code to run its own recovery compact.
 
+A Claude Code request is also checked against the selected model's input-token
+window, which the gateway reads from Kiro's `ListAvailableModels` response. When
+the estimated input exceeds that window, the gateway returns the same
+Claude-style context-window error immediately, before opening the upstream
+request, so Claude Code compacts rather than waiting out the upstream timeout.
+This guard fires only when the input actually exceeds the model's window; a large
+but in-window context on a wide-window model still goes upstream, where a slow
+time-to-first-byte is bounded by the request-header timeout below.
+
 You can override the limit with either:
 
 ```sh
 KIRO_PAYLOAD_SIZE_LIMIT_BYTES=900000
 KIRO_MAX_PAYLOAD_SIZE_MB=1.2
+```
+
+## Kiro Request Timeout
+
+The gateway waits a bounded time for Kiro to return response headers, then
+reports `504`. The default is `60000` ms. A large in-window context can push
+Kiro's time-to-first-byte past that bound, so raise it when large requests on
+wide-window models (such as the 1M-token Claude models) time out before they
+begin streaming:
+
+```sh
+KIRO_RESPONSE_HEADERS_TIMEOUT_MS=180000
 ```
 
 ## Models and Reasoning
