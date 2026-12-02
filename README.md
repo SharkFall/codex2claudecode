@@ -717,6 +717,26 @@ begin streaming:
 KIRO_RESPONSE_HEADERS_TIMEOUT_MS=180000
 ```
 
+## Kiro Web Search
+
+Kiro hosts a single server tool, `web_search`, which the gateway can run on the
+model's behalf and render as Claude `server_tool_use` / `web_search_tool_result`
+blocks. For non-Claude clients the gateway auto-injects this tool and runs a
+preflight that executes the search and feeds the results back before the model
+answers, so the reply is built on them in one turn. This is on by default and can
+be turned off:
+
+```sh
+KIRO_WEB_SEARCH_ENABLED=0
+```
+
+For Claude Code the gateway does not auto-inject `web_search`. Claude Code never
+declares it, and that preflight is disabled for Claude requests, so a
+model-emitted `web_search` would end the turn with result blocks and
+`stop_reason: end_turn` and no answer, which Claude Code reads as a turn that
+finished right after it began. A client that declares its own web search tool is
+still honored.
+
 ## Models and Reasoning
 
 For Kiro, model names are fetched from Kiro's `ListAvailableModels` endpoint and
@@ -766,6 +786,22 @@ Live smoke test using `auth-codex.json`:
 
 ```sh
 bun run test:live
+```
+
+### Debugging request logs
+
+Every request is persisted next to the auth file (for Kiro, `~/.codex2claudecode/`)
+as `request-logs-recent.ndjson` plus one `request-log-details/<id>.json` per
+request, holding the full inbound and upstream request/response bodies, including
+`stop_reason`. Only the most recent 100 are kept. `scripts/inspect-logs.py` scans
+those details and flags two failure fingerprints: a tool the upstream emitted but
+the gateway did not deliver, and a server-side `web_search` that closed the turn
+with `end_turn` and no answer.
+
+```sh
+python3 scripts/inspect-logs.py            # scan the default detail directory
+python3 scripts/inspect-logs.py 20         # last 20 entries
+python3 scripts/inspect-logs.py /path/to/request-log-details
 ```
 
 ## License
