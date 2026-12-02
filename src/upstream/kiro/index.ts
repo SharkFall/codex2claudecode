@@ -200,9 +200,17 @@ export class Kiro_Upstream_Provider implements Upstream_Provider {
     const explicitWebSearch = hasExplicitWebSearchIntent(request)
     const clientWebSearchCall = this.webSearchHeuristics ? clientWebSearchToolCall(request, explicitWebSearch) : undefined
     const clientAllowedDirectoriesCall = this.webSearchHeuristics ? clientAllowedDirectoriesToolCall(request) : undefined
-    const effective = computeEffectiveTools(request.tools, request.toolChoice, {
-      autoWebSearch: !hasClientWebSearchTool(request) && webSearchAutoInjectEnabled() && (!request.textFormat || explicitWebSearch),
-    })
+    // Do not auto-inject Kiro's hosted web_search for Claude Code unless the opt-in web-search
+    // heuristics mode is on (design note in CLAUDE.md and the README "Kiro Web Search" section).
+    // Claude Code never declares web_search, and outside the heuristics preflight the gateway cannot
+    // complete the server-tool round trip in one Claude turn: a model-emitted web_search would then
+    // end the turn with result blocks and stop_reason end_turn and no answer, which reads as a
+    // conversation that stops right after it starts. The heuristics mode pre-runs the search and
+    // feeds results back before the model answers, so it is exempt. Client-declared web search and
+    // non-Claude clients are unaffected.
+    const autoWebSearch = !hasClientWebSearchTool(request) && webSearchAutoInjectEnabled()
+      && (!request.textFormat || explicitWebSearch) && (!isClaudeCodeRequest(request) || this.webSearchHeuristics)
+    const effective = computeEffectiveTools(request.tools, request.toolChoice, { autoWebSearch })
     if ("error" in effective) return canonicalError(400, effective.error)
 
     const model = normalizeKiroModelName(request.model)
@@ -788,8 +796,12 @@ function effortDegradation(
   }
 }
 
-function shouldSignalClaudeContextLimit(request: Canonical_Request) {
+function isClaudeCodeRequest(request: Canonical_Request) {
   return request.metadata.source === "claude"
+}
+
+function shouldSignalClaudeContextLimit(request: Canonical_Request) {
+  return isClaudeCodeRequest(request)
 }
 
 export function normalizeKiroModelName(model: string) {

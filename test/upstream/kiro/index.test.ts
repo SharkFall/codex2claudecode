@@ -135,6 +135,40 @@ describe("Kiro upstream provider", () => {
     expect(generateCalls).toBe(1)
   })
 
+  test("does not auto-inject Kiro web_search into the payload for Claude Code", async () => {
+    let payload: any
+    const provider = providerWithClient({
+      generateAssistantResponse: (body) => {
+        payload = body
+        return Promise.resolve(new Response('{"content":"ok"}'))
+      },
+      listAvailableModels: () => Promise.resolve(["claude-sonnet-4.6"]),
+      listAvailableModelsFull: () => Promise.resolve({ models: [{ modelId: "claude-sonnet-4.6" }] }),
+      checkHealth: () => Promise.resolve({ ok: true }),
+    })
+
+    await provider.proxy(request({ model: "claude-sonnet-4.6", tools: [], metadata: { source: "claude" } }))
+
+    expect(JSON.stringify(payload)).not.toContain("web_search")
+  })
+
+  test("auto-injects Kiro web_search into the payload for non-Claude clients", async () => {
+    let payload: any
+    const provider = providerWithClient({
+      generateAssistantResponse: (body) => {
+        payload = body
+        return Promise.resolve(new Response('{"content":"ok"}'))
+      },
+      listAvailableModels: () => Promise.resolve(["claude-sonnet-4.6"]),
+      listAvailableModelsFull: () => Promise.resolve({ models: [{ modelId: "claude-sonnet-4.6" }] }),
+      checkHealth: () => Promise.resolve({ ok: true }),
+    })
+
+    await provider.proxy(request({ model: "claude-sonnet-4.6", tools: [], metadata: {} }))
+
+    expect(JSON.stringify(payload)).toContain("web_search")
+  })
+
   // Task 22.1 turned both of the two cases below from a 400 into a declared degradation, so the
   // 400 they assert is now the *strict* outcome. They are kept as the strict pair rather than
   // deleted: the messages they check are the ones a rejection still carries, and asserting them
